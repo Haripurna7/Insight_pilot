@@ -1,0 +1,147 @@
+
+import duckdb
+import sqlglot
+
+from sqlglot import exp
+from app.config import settings
+
+
+MAX_RESULT_ROWS = 500
+
+# Functions that could access external data or execute dynamic SQL.
+BLOCKED_FUNCTIONS = {
+    "read_csv",
+    "read_csv_auto",
+    "read_parquet",
+    "read_json",
+    "read_json_auto",
+    "read_text",
+    "read_blob",
+    "read_ndjson",
+    "glob",
+    "query",
+    "query_table",
+    "sqlite_scan",
+    "postgres_scan",
+    "parquet_scan",
+    "iceberg_scan",
+}
+
+
+def execute_readonly_sql(sql: str) -> dict:
+    """
+    Execute a single read-only analytical SQL query against
+    the existing InsightPilot DuckDB warehouse.
+
+    Only SELECT queries referencing existing warehouse tables
+    are permitted.
+    """
+
+    if not sql or not sql.strip():
+        raise ValueError("SQL query cannot be empty.")
+
+    try:
+        statements = sqlglot.parse(sql, read="duckdb")
+    except sqlglot.errors.ParseError as exc:
+        raise ValueError(f"Invalid SQL syntax: {exc}") from exc
+
+    if len(statements) != 1 or statements[0] is None:
+        raise ValueError("Only one SQL statement is permitted.")
+
+    query = statements[0]
+
+    # Permit SELECT and SELECT-based set operations.
+    if not isinstance(query, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
+        raise ValueError("Only read-only SELECT queries are permitted.")
+
+    # Collect common table expression names so that references
+    # to CTEs are not mistaken for physical warehouse tables.
+    cte_names = {
+        cte.alias_or_name.lower()
+        for cte in query.find_all(exp.CTE)
+    }
+
+    con = duckdb.connect(
+        database=str(settings.warehouse_path),
+        read_only=True
+    )
+
+    try:
+        existing_tables = {
+            row[0].lower()
+            for row in con.execute("SHOW TABLES").fetchall()
+        }
+
+        # Validate every table reference.
+        for table in query.find_all(exp.Table):
+            if not isinstance(table.this, exp.Identifier):
+                raise ValueError(
+                    "Table functions and external data sources are not permitted."
+                )
+
+            if table.catalog or table.db:
+                raise ValueError(
+                    "Cross-database table references are not permitted."
+                )
+
+            table_name = table.name.lower()
+
+            if table_name in cte_names:
+                continue
+
+            if table_name not in existing_tables:
+                raise ValueError(
+                    f"Table '{table.name}' does not exist in the warehouse."
+                )
+
+        # Reject potentially dangerous or external-access functions.
+        for function in query.find_all(exp.Func):
+            function_name = function.sql_name().lower()
+
+            if function_name in BLOCKED_FUNCTIONS:
+                raise ValueError(
+                    f"SQL function '{function_name}' is not permitted."
+                )
+
+        # Limit returned records without modifying the saved warehouse.
+        clean_sql = sql.strip().rstrip(";")
+
+        result_sql = (
+            f"SELECT * FROM ({clean_sql}) AS insightpilot_result "
+            f"LIMIT {MAX_RESULT_ROWS + 1}"
+        )
+
+        cursor = con.execute(result_sql)
+
+        columns = [item[0] for item in cursor.description]
+        records = cursor.fetchmany(MAX_RESULT_ROWS + 1)
+
+        truncated = len(records) > MAX_RESULT_ROWS
+        records = records[:MAX_RESULT_ROWS]
+
+        rows = [
+            dict(zip(columns, record))
+            for record in records
+        ]
+
+        # Convert values such as dates and decimals into JSON-safe values.
+        for row in rows:
+            for key, value in row.items():
+                if hasattr(value, "isoformat"):
+                    row[key] = value.isoformat()
+                elif hasattr(value, "item"):
+                    row[key] = value.item()
+
+        return {
+            "success": True,
+            "columns": columns,
+            "rows": rows,
+            "row_count": len(rows),
+            "truncated": truncated,
+            "max_result_rows": MAX_RESULT_ROWS,
+            "execution_engine": "DuckDB",
+            "read_only": True,
+        }
+
+    finally:
+        con.close()
